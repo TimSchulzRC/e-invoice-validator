@@ -333,9 +333,14 @@ export async function findFor(userId: string, filter: FileFilter): Promise<{ nod
 
 /** "Rechnung.pdf" becomes "Rechnung (2).pdf" if the folder already has one. Top levels are per owner. */
 export async function freeName(parentId: string | null, ownerId: string, wanted: string, executor: ReturnType<typeof db> = db()): Promise<string> {
-  const query = executor.selectFrom("node").select("name");
-  const siblings = await (parentId === null ? query.where("parent_id", "is", null).where("owner_id", "=", ownerId) : query.where("parent_id", "=", parentId)).execute();
-  return unused(wanted, new Set(siblings.map((s) => s.name.toLowerCase())));
+  const found = await siblings(parentId, ownerId, executor).select("name").execute();
+  return unused(wanted, new Set(found.map((s) => s.name.toLowerCase())));
+}
+
+/** The nodes directly in a folder. Top levels are per owner. */
+function siblings(parentId: string | null, ownerId: string, executor: ReturnType<typeof db> = db()) {
+  const query = executor.selectFrom("node");
+  return parentId === null ? query.where("parent_id", "is", null).where("owner_id", "=", ownerId) : query.where("parent_id", "=", parentId);
 }
 
 /** The wanted name, or the first "name (n).ext" not in taken (lower case). */
@@ -409,12 +414,64 @@ export async function store(file: File, name: string) {
   };
 }
 
-export async function upload(userId: string, parentId: string | null, file: File): Promise<Node> {
+/** What happens when the folder already has a file of the same name: keep both ("Rechnung (2).pdf") or replace its content. */
+export const duplicateModes = ["keep", "replace"] as const;
+export type DuplicateMode = (typeof duplicateModes)[number];
+
+/**
+ * Which of the given names already belong to a file in the folder. Postgres compares, with lower()
+ * like the unique index, since JavaScript lowercases some letters differently (Greek final sigma).
+ */
+export async function duplicates(userId: string, parentId: string | null, names: string[]): Promise<string[]> {
+  const { ownerId } = await target(userId, parentId);
+  const files = await siblings(parentId, ownerId).select(sql<string>`lower(name)`.as("lowered")).where("kind", "=", "file").execute();
+  if (!files.length || !names.length) return [];
+  // Trimmed like nameSchema does for the upload itself.
+  const trimmed = names.map((name) => name.trim());
+  const { rows } = await sql<{ lowered: string }>`select lower(name) as lowered from unnest(${trimmed}::text[]) as name`.execute(db());
+  const taken = new Set(files.map((file) => file.lowered));
+  return names.filter((_, index) => taken.has(rows[index].lowered));
+}
+
+export async function upload(userId: string, parentId: string | null, file: File, mode: DuplicateMode = "keep"): Promise<Node> {
   const name = uploadName(file);
   await target(userId, parentId);
   const stored = await store(file, name);
   // Checked again after the slow part: access may have ended while the file was validated and stored.
   const { ownerId } = await target(userId, parentId);
+  if (mode === "replace") {
+    // The file keeps its id, name, shares and links; content, check result and uploader change.
+    // The row stays locked until the swap is done, so a second replace of the same file waits and
+    // then displaces this upload's object instead of deleting the same old one.
+    const replaced = await db()
+      .transaction()
+      .execute(async (trx) => {
+        const existing = await siblings(parentId, ownerId, trx)
+          .select(["id", "storage_key"])
+          .where("kind", "=", "file")
+          .where(sql<string>`lower(name)`, "=", sql<string>`lower(${name})`)
+          .forUpdate()
+          .executeTakeFirst();
+        if (!existing) return null;
+        await trx
+          .updateTable("node")
+          .set({
+            ...stored,
+            created_by: userId,
+            uploaded_via: null,
+            uploaded_by: sql<string>`(select email from "user" where id = ${userId})`,
+            updated_at: new Date(),
+          })
+          .where("id", "=", existing.id)
+          .execute();
+        return existing;
+      });
+    if (replaced) {
+      // The row points at the new object already, so a failed delete only leaves an orphan behind.
+      if (replaced.storage_key) await deleteObjects([replaced.storage_key]).catch((error) => console.error(`Deleting ${replaced.storage_key} failed`, error));
+      return listed(userId, replaced.id);
+    }
+  }
   const { id } = await db()
     .insertInto("node")
     .values({
@@ -445,6 +502,8 @@ export async function revalidate(userId: string, id: string): Promise<FileDetail
     .updateTable("node")
     .set({ report: JSON.stringify(report) as never, status: statusOf(report) })
     .where("id", "=", id)
+    // Replaced meanwhile: this report belongs to the old content.
+    .where("storage_key", "=", row.storage_key)
     .execute();
   return fileFor(userId, id);
 }
