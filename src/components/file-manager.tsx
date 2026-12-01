@@ -15,11 +15,11 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuTrigger } from "@/components/ui/context-menu";
 import { Logo } from "@/components/logo";
 import { UserMenu } from "@/components/user-menu";
-import { api, download } from "@/lib/api";
+import { api, download, ownSource } from "@/lib/api";
 import { FILE_TYPE_LABELS } from "@/lib/file-type";
 import type { Node } from "@/lib/nodes";
 import { describeProfile, formatOf } from "@/lib/report";
-import { collectDropped, uploadAll, type Pending } from "@/lib/upload";
+import { collectDropped, oneAtATime, signedIn, uploadAll, type DuplicateChoice, type Pending } from "@/lib/upload";
 import { cn } from "@/lib/utils";
 
 /** Marks drags that started on a row, as opposed to files dragged in from the desktop. */
@@ -54,6 +54,14 @@ export const STATUS = {
 
 export const dateFormat = new Intl.DateTimeFormat("de-DE", { dateStyle: "medium", timeStyle: "short" });
 
+const DUPLICATE_LABELS: Record<DuplicateChoice, string> = { skip: "Überspringen", replace: "Ersetzen", keep: "Beide behalten" };
+
+/** The name the server gives a second copy, "Rechnung.pdf" → "Rechnung (2).pdf" (or a higher number if that is taken too). */
+function keptName(name: string) {
+  const dot = name.lastIndexOf(".");
+  return dot > 0 ? `${name.slice(0, dot)} (2)${name.slice(dot)}` : `${name} (2)`;
+}
+
 export function formatSize(bytes: number) {
   if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024)).toLocaleString("de-DE")} kB`;
   return `${(bytes / 1024 / 1024).toLocaleString("de-DE", { maximumFractionDigits: 1 })} MB`;
@@ -87,6 +95,14 @@ export function FileManager() {
   const [deleting, setDeleting] = useState<Node[] | null>(null);
   const [moving, setMoving] = useState<Node[] | null>(null);
   const [sharing, setSharing] = useState<Shareable | null>(null);
+  /** Names an upload found in its target folder already, and how to tell the upload what the user chose. Kept after closing, so the closing dialog still shows them. */
+  const [duplicates, setDuplicates] = useState<{ names: string[]; answer: (choice: DuplicateChoice | null) => void; open: boolean } | null>(null);
+  const [askDuplicates] = useState(() => oneAtATime((names) => new Promise((answer) => setDuplicates({ names, answer, open: true }))));
+  const answerDuplicates = (choice: DuplicateChoice | null) => {
+    if (!duplicates?.open) return;
+    duplicates.answer(choice);
+    setDuplicates({ ...duplicates, open: false });
+  };
   const [dropTarget, setDropTarget] = useState<string | null>(null);
   const [marquee, setMarquee] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -159,8 +175,10 @@ export function FileManager() {
   });
 
   const upload = async (parentId: string | null, pending: Pending[]) => {
-    await uploadAll(parentId, pending);
+    await uploadAll(parentId, pending, signedIn(askDuplicates));
     refresh();
+    // A replaced file keeps its id, so the viewer's cached details and content would be the old ones.
+    queryClient.invalidateQueries({ queryKey: [ownSource.key] });
   };
 
   const open = (node: Node) => setQuery(node.kind === "folder" ? { ordner: node.id } : { datei: node.id });
@@ -694,6 +712,46 @@ export function FileManager() {
             >
               Löschen
             </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog
+        open={duplicates?.open ?? false}
+        onOpenChange={(isOpen) => !isOpen && answerDuplicates(null)}
+      >
+        <AlertDialogContent className="data-[size=default]:sm:max-w-lg">
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {duplicates?.names.length === 1 ? `„${duplicates.names[0]}“ gibt es hier schon` : `${duplicates?.names.length} Dateien gibt es hier schon`}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {duplicates && duplicates.names.length > 1
+                ? "Überspringen lädt diese Dateien nicht hoch. Ersetzen tauscht den Inhalt der vorhandenen aus, Name und Freigaben bleiben. Beide behalten speichert die neuen zusätzlich mit einer Nummer im Namen,"
+                : "Überspringen lädt die neue Datei nicht hoch. Ersetzen tauscht den Inhalt der vorhandenen aus, Name und Freigaben bleiben. Beide behalten speichert die neue zusätzlich mit einer Nummer im Namen,"}{" "}
+              etwa „{keptName(duplicates?.names[0] ?? "")}“.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          {duplicates && duplicates.names.length > 1 && (
+            <ul className="max-h-40 overflow-y-auto rounded-md border px-3 py-2 text-sm">
+              {duplicates.names.map((name) => (
+                <li key={name} className="truncate">
+                  {name}
+                </li>
+              ))}
+            </ul>
+          )}
+          <AlertDialogFooter>
+            <AlertDialogCancel>Abbrechen</AlertDialogCancel>
+            {(["skip", "replace", "keep"] as const).map((choice) => (
+              <AlertDialogAction
+                key={choice}
+                variant={choice === "keep" ? "default" : choice === "replace" ? "destructive" : "outline"}
+                onClick={() => answerDuplicates(choice)}
+              >
+                {DUPLICATE_LABELS[choice]}
+              </AlertDialogAction>
+            ))}
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

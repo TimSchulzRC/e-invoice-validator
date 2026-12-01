@@ -86,11 +86,15 @@ class Session {
   folder(parentId, name) {
     return this.fetch("/api/nodes", { method: "POST", json: { parentId, name } });
   }
-  upload(parentId, name) {
+  upload(parentId, name, duplicate, content = invoice(name)) {
     const form = new FormData();
-    form.set("file", new File([invoice(name)], name, { type: "application/xml" }));
+    form.set("file", new File([content], name, { type: "application/xml" }));
     if (parentId) form.set("parentId", parentId);
+    if (duplicate) form.set("duplicate", duplicate);
     return this.fetch("/api/nodes/upload", { method: "POST", form });
+  }
+  duplicates(parentId, names) {
+    return this.fetch("/api/nodes/duplicates", { method: "POST", json: { parentId, names } });
   }
   file(id) {
     return this.fetch(`/api/nodes/${id}`);
@@ -490,7 +494,48 @@ heading("9. Personen außerhalb laden über einen Link hoch");
   await anna.remove([flut.id]);
 }
 
-heading("10. Nutzer entfernen: der Admin übernimmt die Dateien");
+heading("10. Gleiche Dateinamen beim Hochladen");
+{
+  const existing = "rechnung-fuer-ben-umbenannt.xml";
+  const found = await ben.duplicates(fuerBen.id, ["Rechnung-Fuer-Ben-Umbenannt.xml", "ganz-neu.xml"]);
+  check("Ben fragt in Annas Ordner: nur die vorhandene Datei ist ein Duplikat, auch mit anderer Schreibweise", JSON.stringify(found.data?.names) === JSON.stringify(["Rechnung-Fuer-Ben-Umbenannt.xml"]), `HTTP ${found.status} ${JSON.stringify(found.data)}`);
+  check("Ein Name mit geschütztem Leerzeichen vorn zählt wie beim Hochladen als derselbe", (await ben.duplicates(fuerBen.id, [`\u00a0${existing}`])).data?.names?.length === 1);
+  check("Ordner zählen nicht als Duplikat", (await ben.duplicates(fuerBen.id, ["Von Ben angelegt"])).data?.names?.length === 0);
+  check("Carla fragt in »Anna für alle« (nur ansehen) → 403", ...statusIs(await carla.duplicates(alle.id, ["rechnung-alle.xml"]), 403));
+  check("Ben fragt in »Anna privat« → 404", ...statusIs(await ben.duplicates(privat.id, ["rechnung-privat.xml"]), 404));
+
+  const before = names(await anna.list(fuerBen.id)).length;
+  const replaced = await ben.upload(fuerBen.id, existing.toUpperCase(), "replace", invoice("ERSETZT-VON-BEN"));
+  check("Ersetzen behält Id und Namen der vorhandenen Datei", replaced.status === 200 && replaced.data?.id === fuerBenFile.id && replaced.data?.name === existing, `HTTP ${replaced.status} ${replaced.data?.name}`);
+  check("Der Inhalt ist der neue", (await anna.content(fuerBenFile.id)).text.includes("ERSETZT-VON-BEN"));
+  check("Ersetzen legt keine weitere Datei an", names(await anna.list(fuerBen.id)).length === before);
+  check("Als Uploader steht jetzt Ben da", byName(await anna.list(fuerBen.id), existing)?.uploadedBy === BEN, JSON.stringify(byName(await anna.list(fuerBen.id), existing)?.uploadedBy));
+
+  const kept = await ben.upload(fuerBen.id, existing, "keep");
+  check("Beide behalten: die neue heißt »rechnung-fuer-ben-umbenannt (2).xml«", kept.data?.name === "rechnung-fuer-ben-umbenannt (2).xml", `${kept.status} ${kept.data?.name}`);
+  check("Ohne Angabe wie bisher: »… (3).xml«", (await ben.upload(fuerBen.id, existing)).data?.name === "rechnung-fuer-ben-umbenannt (3).xml");
+  const fresh = await ben.upload(fuerBen.id, "ersetzen-ohne-vorlage.xml", "replace");
+  check("Ersetzen ohne vorhandene Datei legt sie neu an", fresh.status === 200 && fresh.data?.name === "ersetzen-ohne-vorlage.xml", `${fresh.status} ${fresh.data?.name}`);
+  // JavaScript lowercases "ΟΣ" to "ος", Postgres to "οσ". The dialog must offer Replace exactly when Replace replaces.
+  const sigma = await must(await ben.upload(fuerBen.id, "ΟΣ-1.xml"), "Hochladen");
+  for (const asked of ["ος-1.xml", "οσ-1.xml"]) {
+    const reported = (await ben.duplicates(fuerBen.id, [asked])).data?.names?.length === 1;
+    const result = await ben.upload(fuerBen.id, asked, "replace");
+    check(`»${asked}« neben »ΟΣ-1.xml«: Duplikat gemeldet genau dann, wenn Ersetzen ersetzt`, reported === (result.data?.id === sigma.id), `gemeldet ${reported}, ersetzt ${result.data?.id === sigma.id}`);
+  }
+  check("Unbekannte Wahl → 400", ...statusIs(await ben.upload(fuerBen.id, existing, "egal"), 400));
+  check("Carla ersetzt in »Anna für alle« → 403", ...statusIs(await carla.upload(alle.id, "rechnung-alle.xml", "replace"), 403));
+  check("Annas Datei dort ist unverändert", !(await anna.content(alleFile.id)).text.includes("ERSETZT"));
+
+  await must(await anna.upload(null, "oben.xml"), "Hochladen");
+  check("Oben gehört jedem seine eigene Ebene: Anna hat »oben.xml«", (await anna.duplicates(null, ["oben.xml"])).data?.names?.length === 1);
+  check("Ben hat oben keins", (await ben.duplicates(null, ["oben.xml"])).data?.names?.length === 0);
+  const benTop = await ben.upload(null, "oben.xml", "replace", invoice("BEN-OBEN"));
+  check("Bens »Ersetzen« oben legt seine eigene Datei an und lässt Annas in Ruhe", benTop.status === 200 && benTop.data?.ownerId === people[BEN] && !(await anna.content(byName(await anna.root(), "oben.xml").id)).text.includes("BEN-OBEN"));
+  await ben.remove([benTop.data.id]);
+}
+
+heading("11. Nutzer entfernen: der Admin übernimmt die Dateien");
 {
   const doraFolder = await must(await dora.folder(null, "Dora Projekt"), "Ordner anlegen");
   await must(await dora.upload(doraFolder.id, "rechnung-dora.xml"), "Hochladen");
@@ -504,7 +549,7 @@ heading("10. Nutzer entfernen: der Admin übernimmt die Dateien");
   check("Doras Sitzung ist ungültig", (await dora.root()).status === 401);
 }
 
-heading("11. MCP-Server: Claude sieht genau, was die Person sieht, und ändert nichts");
+heading("12. MCP-Server: Claude sieht genau, was die Person sieht, und ändert nichts");
 {
   const MCP = `${BASE}/api/mcp`;
   const REDIRECT = "http://127.0.0.1:33418/callback";

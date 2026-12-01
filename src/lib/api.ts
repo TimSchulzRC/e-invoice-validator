@@ -55,10 +55,12 @@ export const api = {
   revoke: (id: string) => request(ok, `/api/permissions/${id}`, { method: "DELETE" }),
   colleagues: () => request(z.array(colleagueSchema), "/api/users"),
   invite: (email: string) => request(ok, "/api/users/invite", json("POST", { email })),
-  upload: (parentId: string | null, file: File) => {
+  duplicates: (parentId: string | null, names: string[]) => request(z.object({ names: z.array(z.string()) }), "/api/nodes/duplicates", json("POST", { parentId, names })),
+  upload: (parentId: string | null, file: File, duplicate: "keep" | "replace" = "keep") => {
     const body = new FormData();
     body.set("file", file);
     if (parentId) body.set("parentId", parentId);
+    body.set("duplicate", duplicate);
     return request(nodeSchema, "/api/nodes/upload", { method: "POST", body });
   },
 };
