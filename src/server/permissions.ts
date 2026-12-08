@@ -1,7 +1,7 @@
 import type { Colleague, Permission } from "@/lib/nodes";
 import { db } from "./db";
 import { HttpError } from "./http";
-import { requireAccess } from "./nodes";
+import { ownerTurn, requireAccess, requireShareable } from "./nodes";
 
 /*
  * Sharing inside the app: the owner of a folder or file gives everyone, or chosen people with an
@@ -33,19 +33,24 @@ export async function grant(userId: string, nodeId: string, input: { userId: str
   await requireAccess(userId, nodeId, "owner");
   if (input.userId === userId) throw new HttpError(400, "Das gehört dir schon");
   if (input.userId && !(await db().selectFrom("user").select("id").where("id", "=", input.userId).executeTakeFirst())) throw new HttpError(404, "Diese Person gibt es nicht");
-  const existing = await db()
-    .selectFrom("permission")
-    .select("id")
-    .where("node_id", "=", nodeId)
-    .where("user_id", input.userId === null ? "is" : "=", input.userId)
-    .executeTakeFirst();
-  const { id } = existing
-    ? await db().updateTable("permission").set({ can_edit: input.canEdit }).where("id", "=", existing.id).returning("id").executeTakeFirstOrThrow()
-    : await db()
-        .insertInto("permission")
-        .values({ node_id: nodeId, user_id: input.userId, can_edit: input.canEdit, created_by: userId })
-        .returning("id")
-        .executeTakeFirstOrThrow();
+  // In the owner's turn, so a move into the Agents folder cannot slip in between the check and the write.
+  const id = await ownerTurn(userId, async (trx) => {
+    await requireShareable(nodeId, trx);
+    const existing = await trx
+      .selectFrom("permission")
+      .select("id")
+      .where("node_id", "=", nodeId)
+      .where("user_id", input.userId === null ? "is" : "=", input.userId)
+      .executeTakeFirst();
+    const written = existing
+      ? await trx.updateTable("permission").set({ can_edit: input.canEdit }).where("id", "=", existing.id).returning("id").executeTakeFirstOrThrow()
+      : await trx
+          .insertInto("permission")
+          .values({ node_id: nodeId, user_id: input.userId, can_edit: input.canEdit, created_by: userId })
+          .returning("id")
+          .executeTakeFirstOrThrow();
+    return written.id;
+  });
   return toPermission(await permissions().where("permission.id", "=", id).executeTakeFirstOrThrow());
 }
 

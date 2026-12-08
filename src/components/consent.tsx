@@ -19,12 +19,17 @@ function host(uri: string | null) {
   }
 }
 
+/** Matches AGENT_UPLOAD_SCOPE in server/auth.ts, which the client cannot import. */
+const UPLOAD_SCOPE = "agent-folder:write";
+
 /**
- * An MCP client such as Claude Code asks to read the user's files. Better Auth sends the user here
- * after sign-in with a signed request in the address; agreeing or refusing returns to the client.
+ * An MCP client such as Claude Code asks to read the user's files, and maybe to upload into their
+ * Agents folder. Better Auth sends the user here after sign-in with a signed request in the address;
+ * agreeing or refusing returns to the client.
  */
 export function Consent() {
-  const [query] = useQueryStates({ client_id: parseAsString, redirect_uri: parseAsString });
+  const [query] = useQueryStates({ client_id: parseAsString, redirect_uri: parseAsString, scope: parseAsString });
+  const uploads = query.scope?.split(" ").includes(UPLOAD_SCOPE) ?? false;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const session = authClient.useSession();
@@ -70,8 +75,15 @@ export function Consent() {
                 <strong>{client.isPending ? "…" : name}</strong> möchte in deinem Namen lesen, was du hier sehen darfst: deine Ordner, was andere mit dir teilen, die
                 Dateien und ihre Prüfergebnisse.
               </p>
+              {uploads && (
+                <p>
+                  Außerdem möchte sie Dateien in deinen Ordner <strong>Agents</strong> hochladen und dort gleichnamige ersetzen. Den Ordner legt sie beim ersten Hochladen
+                  an. Er und alles darin lassen sich nicht teilen, nur du siehst ihn.
+                </p>
+              )}
               <p className="text-muted-foreground">
-                Ändern, hochladen oder löschen kann die Anwendung nichts. Sie darf Rechnungen, die sie selbst mitbringt, prüfen lassen; die werden nirgends gespeichert.
+                {uploads ? "Anderswo ändert oder löscht die Anwendung nichts und lädt nichts hoch." : "Ändern, hochladen oder löschen kann die Anwendung nichts."} Sie darf Rechnungen, die sie
+                selbst mitbringt, prüfen lassen, ohne sie zu speichern.
                 {session.data && <> Angemeldet als {session.data.user.email}.</>}
                 {target && <> Danach geht es weiter zu {target}.</>}
               </p>

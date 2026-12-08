@@ -1,7 +1,7 @@
 "use client";
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowDown, ArrowUp, ChevronRight, CircleCheck, CircleX, Download, Eye, FileText, Folder, FolderInput, FolderPlus, PenLine, Share2, Trash2, TriangleAlert, Upload, Users, X } from "lucide-react";
+import { ArrowDown, ArrowUp, Bot, ChevronRight, CircleCheck, CircleX, Download, Eye, FileText, Folder, FolderInput, FolderPlus, PenLine, Share2, Trash2, TriangleAlert, Upload, Users, X } from "lucide-react";
 import { parseAsString, useQueryStates } from "nuqs";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
@@ -140,6 +140,11 @@ export function FileManager() {
   const canAdd = folderAccess !== "view";
   const canChange = (node: Node) => (ordner === null ? node.access === "owner" : canAdd);
   const changeable = selection.length > 0 && selection.every(canChange);
+  // The Agents folder stays at the top level, so nothing above it could share it.
+  const movable = changeable && !selection.some((node) => node.agent);
+  // Nothing in the Agents folder can be shared; the server refuses it too.
+  const inAgents = listing.data?.agent ?? false;
+  const canShare = (node: Node) => node.access === "owner" && !node.agent && !inAgents;
   const refresh = () => {
     queryClient.invalidateQueries({ queryKey: ["nodes"] });
     queryClient.invalidateQueries({ queryKey: ["folders"] });
@@ -343,7 +348,7 @@ export function FileManager() {
   const single = selection.length === 1 ? selection[0] : null;
   // Only the owner shares, as with rows. The root has no crumb, so nothing to share there.
   const current = path.at(-1);
-  const here: Shareable | null = current && folderAccess === "owner" ? { ...current, kind: "folder" } : null;
+  const here: Shareable | null = current && folderAccess === "owner" && !inAgents ? { ...current, kind: "folder" } : null;
 
   return (
     <main className="flex h-dvh flex-col">
@@ -406,12 +411,17 @@ export function FileManager() {
               <Eye /> Nur ansehen
             </Badge>
           )}
+          {inAgents && (
+            <Badge variant="secondary" className="ml-1.5" title="Hier legen Agents wie Claude Code Dateien ab. Nur du siehst sie, teilen lässt sich hier nichts.">
+              <Bot /> Nicht teilbar
+            </Badge>
+          )}
         </nav>
 
         {selection.length > 0 ? (
           <>
             <span className="text-sm text-muted-foreground tabular-nums">{selection.length} ausgewählt</span>
-            {single?.access === "owner" && (
+            {single && canShare(single) && (
               <Button variant="outline" size="sm" onClick={() => setSharing(single)}>
                 <Share2 /> Teilen
               </Button>
@@ -421,9 +431,11 @@ export function FileManager() {
             </Button>
             {changeable && (
               <>
-                <Button variant="outline" size="sm" onClick={() => setMoving(selection)}>
-                  <FolderInput /> Verschieben
-                </Button>
+                {movable && (
+                  <Button variant="outline" size="sm" onClick={() => setMoving(selection)}>
+                    <FolderInput /> Verschieben
+                  </Button>
+                )}
                 <Button variant="outline" size="sm" onClick={() => setDeleting(selection)}>
                   <Trash2 /> Löschen
                 </Button>
@@ -547,7 +559,7 @@ export function FileManager() {
                   />
                   {/* Dragging the icon or name moves the row; dragging anywhere else in the row draws a selection rectangle. */}
                   <div
-                    draggable={renaming !== node.id && canChange(node)}
+                    draggable={renaming !== node.id && canChange(node) && !node.agent}
                     onDragStart={(event) => {
                       const ids = isSelected ? [...selected] : [node.id];
                       if (!isSelected) setSelected(new Set(ids));
@@ -556,7 +568,13 @@ export function FileManager() {
                     }}
                     className={cn("flex min-w-0 items-center gap-2.5", renaming === node.id && "flex-1")}
                   >
-                  {node.kind === "folder" ? <Folder className="size-4 shrink-0 fill-sky-500/20 text-sky-600" /> : <FileText className="size-4 shrink-0 text-muted-foreground" />}
+                  {node.agent ? (
+                    <Bot className="size-4 shrink-0 text-sky-600" aria-label="Agents-Ordner" />
+                  ) : node.kind === "folder" ? (
+                    <Folder className="size-4 shrink-0 fill-sky-500/20 text-sky-600" />
+                  ) : (
+                    <FileText className="size-4 shrink-0 text-muted-foreground" />
+                  )}
                   {renaming === node.id ? (
                     <RenameInput
                       name={node.name}
@@ -668,7 +686,7 @@ export function FileManager() {
               <ContextMenuItem onClick={() => download(selection.map((node) => node.id))}>
                 <Download /> Herunterladen
               </ContextMenuItem>
-              {single?.access === "owner" && (
+              {single && canShare(single) && (
                 <ContextMenuItem onClick={() => setSharing(single)}>
                   <Share2 /> Teilen
                 </ContextMenuItem>
@@ -681,9 +699,11 @@ export function FileManager() {
                       <PenLine /> Umbenennen
                     </ContextMenuItem>
                   )}
-                  <ContextMenuItem onClick={() => setMoving(selection)}>
-                    <FolderInput /> Verschieben
-                  </ContextMenuItem>
+                  {movable && (
+                    <ContextMenuItem onClick={() => setMoving(selection)}>
+                      <FolderInput /> Verschieben
+                    </ContextMenuItem>
+                  )}
                   <ContextMenuSeparator />
                   <ContextMenuItem variant="destructive" onClick={() => setDeleting(selection)}>
                     <Trash2 /> Löschen

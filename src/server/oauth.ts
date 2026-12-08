@@ -3,7 +3,7 @@ import { oauthProviderResourceClient } from "@better-auth/oauth-provider/resourc
 import type { BetterAuthOptions } from "better-auth";
 import { connection } from "next/server";
 import { pool } from "./db";
-import { auth, MCP_SCOPE, mcpUrl, ready } from "./auth";
+import { AGENT_UPLOAD_SCOPE, auth, MCP_SCOPE, mcpUrl, ready } from "./auth";
 
 /*
  * Sign-in for the MCP server: the discovery documents an MCP client reads before it registers, and
@@ -30,7 +30,7 @@ export async function protectedResourceMetadata() {
   const metadata = await resourceClient().getProtectedResourceMetadata({
     resource: mcpUrl(),
     resource_name: "E-Invoice Validator",
-    scopes_supported: [MCP_SCOPE, "offline_access"],
+    scopes_supported: [MCP_SCOPE, AGENT_UPLOAD_SCOPE, "offline_access"],
     bearer_methods_supported: ["header"],
   });
   return Response.json(metadata, { headers: { "Cache-Control": "no-store" } });
@@ -48,17 +48,22 @@ function isFailure(error: unknown): error is Failure {
   return typeof error === "object" && error !== null && typeof (error as Failure).statusCode === "number";
 }
 
+/** Who an MCP request acts for, and whether they allowed this client to upload into their Agents folder. */
+export type McpUser = { id: string; email: string; canUpload: boolean };
+
 /**
  * The user an MCP request acts for. The token must be an access token this app issued for the MCP
  * server; tokens for anything else, session cookies and ID tokens do not count. Someone removed or
  * locked out in the meantime gets nothing, even with a token that has not expired yet.
  */
-export async function mcpUser(request: Request): Promise<{ id: string; email: string } | Response> {
+export async function mcpUser(request: Request): Promise<McpUser | Response> {
   await prepared();
   let subject: string | undefined;
+  let scopes: string[] = [];
   try {
     const claims = await resourceClient().verifyAccessTokenRequest(request, { verifyOptions: { audience: mcpUrl(), typ: "at+jwt", requiredClaims: ["sub", "azp"] } });
     subject = claims.sub;
+    scopes = typeof claims.scope === "string" ? claims.scope.split(" ") : [];
   } catch (error) {
     if (!isFailure(error) || error.statusCode >= 500) throw error;
     return Response.json(error.body ?? { error: "invalid_token" }, { status: error.statusCode, headers: error.headers });
@@ -75,7 +80,7 @@ export async function mcpUser(request: Request): Promise<{ id: string; email: st
       { status: 401, headers: { "WWW-Authenticate": `Bearer error="invalid_token", resource_metadata="${resourceMetadataUrl()}"` } },
     );
   }
-  return { id: user.id, email: user.email };
+  return { id: user.id, email: user.email, canUpload: scopes.includes(AGENT_UPLOAD_SCOPE) };
 }
 
 export function resourceMetadataUrl() {

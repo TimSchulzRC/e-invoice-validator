@@ -12,9 +12,9 @@ export async function POST(request: Request) {
     checkOrigin(request);
     const user = await mcpUser(request);
     if (user instanceof Response) return user;
-    // The SDK's limit of 4 MiB would turn away a PDF of about 3 MB sent to validate_file as base64.
+    // The SDK's limit of 4 MiB would turn away a PDF of about 3 MB sent to validate_file or upload_file as base64.
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true, maxRequestBodySize: MAX_REQUEST_BYTES });
-    await mcpServer(user.id, user.email).connect(transport);
+    await mcpServer(user).connect(transport);
     return await transport.handleRequest(request);
   } catch (error) {
     if (error instanceof HttpError) return Response.json({ error: error.message }, { status: error.status });

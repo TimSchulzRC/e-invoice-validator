@@ -27,6 +27,8 @@ type NodeTable = {
   uploaded_by: string | null;
   /** Whose files these are. A node belongs to the owner of its top folder; see nodes.ts. */
   owner_id: string;
+  /** Marks the owner's Agents folder, where MCP clients upload. Only ever on a folder at the top level. */
+  agent: Generated<boolean>;
   created_at: Generated<Date>;
   updated_at: Generated<Date>;
 };
@@ -117,6 +119,9 @@ export async function migrateAppTables(adminEmail: string) {
   await sql`alter table node add column if not exists uploaded_via uuid references share(id) on delete set null`.execute(db());
   await sql`create index if not exists node_uploaded_via on node (uploaded_via, created_at) where uploaded_via is not null`.execute(db());
   await migrateUploader();
+  // At most one Agents folder per person. Existing folders are never one, so nothing changes for them.
+  await sql`alter table node add column if not exists agent boolean not null default false`.execute(db());
+  await sql`create unique index if not exists node_agent_folder on node (owner_id) where agent`.execute(db());
 }
 
 /**

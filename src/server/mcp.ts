@@ -2,19 +2,21 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { decodeText, FILE_TYPE_LABELS, FILE_TYPES, isPdf } from "@/lib/file-type";
-import { MAX_FILE_BYTES, type Crumb, type Node } from "@/lib/nodes";
+import { MAX_FILE_BYTES, nameSchema, type Crumb, type Node } from "@/lib/nodes";
 import { describeProfile, formatOf, reportFor, rulesetFor, RULESETS, rulesetsFor, type Report, type Ruleset } from "@/lib/report";
 import { HttpError } from "./http";
-import { contentFor, fileFor, findFor, list, validateUnstored } from "./nodes";
+import { contentFor, duplicateModes, fileFor, findFor, list, uploadToAgentFolder, validateUnstored } from "./nodes";
+import type { McpUser } from "./oauth";
 import { embeddedXml } from "./pdf";
 import { statusOf } from "./validate";
 
 /*
- * The MCP server for Claude Code and other MCP clients. It only reads, and every tool goes through
- * the same access checks as the app's own API with the id of the signed-in user, so a client sees
- * exactly what that person sees in the app and nothing more. See app/api/mcp/route.ts for sign-in.
- * validate_file is the one tool that takes a file in: it checks it and returns the report, but
- * stores neither, so it changes nothing in anyone's files either.
+ * The MCP server for Claude Code and other MCP clients. Every tool goes through the same access
+ * checks as the app's own API with the id of the signed-in user, so a client sees exactly what that
+ * person sees in the app and nothing more. See app/api/mcp/route.ts for sign-in.
+ * validate_file checks a file it is given and stores nothing. upload_file is the only tool that
+ * writes: it stores into the user's Agents folder, which nobody can share (see nodes.ts), and only
+ * if the user allowed that when connecting the client.
  */
 
 const STATUS_TEXT: Record<NonNullable<Node["status"]>, string> = {
@@ -52,6 +54,7 @@ function describe(node: Node) {
     updatedAt: node.updatedAt,
     access: node.access,
     owner: node.owner ?? "you",
+    ...(node.agent && { agentFolder: true }),
   };
 }
 
@@ -68,7 +71,7 @@ function validation(report: Report, ruleset: Ruleset | undefined) {
   };
 }
 
-/** The bytes of a file passed to validate_file, either as text or as base64. */
+/** The bytes of a file passed to validate_file or upload_file, either as text or as base64. */
 function passedBytes({ content, contentBase64 }: { content?: string; contentBase64?: string }) {
   if ((content === undefined) === (contentBase64 === undefined)) throw new HttpError(400, "Entweder content oder contentBase64 angeben");
   // Text arrives decoded and goes out as UTF-8, so a declaration naming another encoding would mislead the validator.
@@ -96,12 +99,16 @@ function tool<Args>(run: (args: Args) => Promise<unknown>) {
 }
 
 const id = z.uuid();
+const passedFile = {
+  content: z.string().max(MAX_FILE_BYTES).optional().describe("The file as text, for XML"),
+  contentBase64: z.string().max(MAX_BASE64_CHARS).optional().describe("The file base64-encoded, for a PDF or any file"),
+};
 
-export function mcpServer(userId: string, email: string) {
+export function mcpServer({ id: userId, email, canUpload }: McpUser) {
   const server = new McpServer(
-    { name: "e-invoice-validator", version: "1.0.0" },
+    { name: "e-invoice-validator", version: "1.1.0" },
     {
-      instructions: `Read-only access to the files of ${email} in E-Invoice Validator: e-invoices (ZUGFeRD/Factur-X PDFs, XRechnung and other CII or UBL XML), IDocs, EDIFACT, CSV, JSON and text files, with the stored result of the Mustang validator for each invoice. You see exactly what this person sees in the app: their own folders and what others shared with them. Nothing in these files can be changed here. Start with list_folder or find_files, then get_file for the validation report and read_file for the content. validate_file checks an invoice you pass in (for example a local file) with the same validator and stores neither the file nor the result.`,
+      instructions: `Access to the files of ${email} in E-Invoice Validator: e-invoices (ZUGFeRD/Factur-X PDFs, XRechnung and other CII or UBL XML), IDocs, EDIFACT, CSV, JSON and text files, with the stored result of the Mustang validator for each invoice. You see exactly what this person sees in the app: their own folders and what others shared with them. Start with list_folder or find_files, then get_file for the validation report and read_file for the content. validate_file checks an invoice you pass in (for example a local file) with the same validator and stores neither the file nor the result. upload_file stores a file in this person's Agents folder, the only place you can write to, so they can open it in the app; nothing else in their files can be changed here.${canUpload ? "" : " This connection was not allowed to upload, so upload_file fails until the person connects again and allows it."}`,
     },
   );
 
@@ -202,8 +209,7 @@ export function mcpServer(userId: string, email: string) {
         "Checks an e-invoice you pass in (ZUGFeRD/Factur-X PDF, XRechnung or other CII or UBL XML) with the same Mustang validator as the app and returns the report in the shape of get_file. Neither the file nor the report is stored: nothing appears in the user's folders and nothing there changes. Pass XML as text in content, or any file (a PDF must) base64-encoded in contentBase64, up to 50 MB. ruleset 'xrechnung' or 'slowakei' reads the report as an XRechnung or Slovak check, like in get_file.",
       inputSchema: {
         name: z.string().min(1).max(255).default("rechnung").describe("File name, e.g. rechnung.xml; it appears in the validator's messages"),
-        content: z.string().max(MAX_FILE_BYTES).optional().describe("The file as text, for XML"),
-        contentBase64: z.string().max(MAX_BASE64_CHARS).optional().describe("The file base64-encoded, for a PDF or any file"),
+        ...passedFile,
         ruleset: z.enum(RULESETS).optional(),
       },
       // Reads nothing of the user's and writes nothing anywhere; the same file gives the same report.
@@ -223,6 +229,30 @@ export function mcpServer(userId: string, email: string) {
         validation: validation(report, ruleset),
       };
     }),
+  );
+
+  server.registerTool(
+    "upload_file",
+    {
+      title: "Upload a file to the Agents folder",
+      description:
+        "Stores a file in the user's Agents folder in E-Invoice Validator and returns it like get_file, with the validation report for an invoice. The Agents folder is the only place this tool writes to: it lies at the user's top level, is created on the first upload, and neither it nor anything in it can be shared, so only the user sees what you upload. Accepts the same files as the app (PDF, CII or UBL XML, IDoc, EDIFACT, CSV, JSON, text), up to 50 MB: XML and other text in content, a PDF or any file base64-encoded in contentBase64. If the folder already has a file of that name, onDuplicate 'keep' (default) stores the new one as 'name (2).xml', 'replace' overwrites the old one's content. Use validate_file instead when the user does not need to keep the file.",
+      inputSchema: {
+        name: nameSchema.describe("File name with its ending, e.g. rechnung.xml"),
+        ...passedFile,
+        onDuplicate: z.enum(duplicateModes).default("keep"),
+        ruleset: z.enum(RULESETS).optional(),
+      },
+      // Writes only into the Agents folder, but 'replace' overwrites a file there, and every call with 'keep' adds one.
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+    },
+    tool(
+      async ({ name, onDuplicate, ruleset, ...passed }: { name: string; content?: string; contentBase64?: string; onDuplicate: (typeof duplicateModes)[number]; ruleset?: Ruleset }) => {
+        if (!canUpload) throw new HttpError(403, "Diese Verbindung darf nichts hochladen. Verbinde die Anwendung neu und erlaube dabei das Hochladen in den Agents-Ordner.");
+        const { node, path, report } = await uploadToAgentFolder(userId, passedBytes(passed), name, onDuplicate);
+        return { file: describe(node), folder: pathText(path), folderId: node.parentId, validation: report && validation(report, ruleset) };
+      },
+    ),
   );
 
   return server;
