@@ -7,6 +7,7 @@ import { parseAsString, useQueryStates } from "nuqs";
 import { useMemo, useRef, useState } from "react";
 import { DEV_CODE } from "@/lib/dev";
 import { dateFormat, FormatCell, formatSize, STATUS } from "@/components/file-manager";
+import { FileName } from "@/components/file-name";
 import { Logo } from "@/components/logo";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -218,7 +219,7 @@ function SharedFolder({ token, name, rootId, expiresOn, canUpload }: { token: st
               <div key={node.id} role="row" onClick={() => open(node)} className={cn(GRID, "group h-10 cursor-pointer border-b text-sm hover:bg-muted/50")}>
                 <div className="flex min-w-0 items-center gap-2.5">
                   {node.kind === "folder" ? <Folder className="size-4 shrink-0 fill-sky-500/20 text-sky-600" /> : <FileText className="size-4 shrink-0 text-muted-foreground" />}
-                  <span className="truncate">{node.name}</span>
+                  <FileName name={node.name} />
                   <button
                     type="button"
                     aria-label={`${node.name} herunterladen`}
