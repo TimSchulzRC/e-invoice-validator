@@ -6,7 +6,7 @@ import { db } from "./db";
 import { env } from "./env";
 import { HttpError } from "./http";
 import { sendShareCode, sendShareInvitation } from "./mail";
-import { children, content, details, find, freeName, pathTo, requireAccess, store, toNode, uploadName, zipSegmentSql } from "./nodes";
+import { children, content, details, find, freeName, ownerTurn, pathTo, requireAccess, requireShareable, store, toNode, uploadName, zipSegmentSql } from "./nodes";
 import { deleteObjects } from "./storage";
 
 /*
@@ -113,12 +113,16 @@ export async function createShare(nodeId: string, options: { email: string; expi
     const { rows } = await sql<{ past: boolean }>`select ${options.expiresOn}::date < current_date as past`.execute(db());
     if (rows[0].past) throw new HttpError(400, "Das Ablaufdatum liegt in der Vergangenheit");
   }
-  const { id, token } = await db()
-    .insertInto("share")
-    // 144 random bits: nobody guesses a link.
-    .values({ token: randomBytes(18).toString("base64url"), node_id: nodeId, email: options.email, expires_on: options.expiresOn ?? null, created_by: user.id })
-    .returning(["id", "token"])
-    .executeTakeFirstOrThrow();
+  // In the owner's turn, so a move into the Agents folder cannot slip in between the check and the write.
+  const { id, token } = await ownerTurn(user.id, async (trx) => {
+    await requireShareable(nodeId, trx);
+    return trx
+      .insertInto("share")
+      // 144 random bits: nobody guesses a link.
+      .values({ token: randomBytes(18).toString("base64url"), node_id: nodeId, email: options.email, expires_on: options.expiresOn ?? null, created_by: user.id })
+      .returning(["id", "token"])
+      .executeTakeFirstOrThrow();
+  });
   const inviter = user.name && user.name !== user.email.split("@")[0] ? user.name : user.email;
   await sendShareInvitation(options.email, { inviter, name: node.name, url: `${env().APP_URL}/s/${token}`, expiresOn: options.expiresOn ?? null }).catch(async (error) => {
     console.error("Sending the share invitation failed", error);
@@ -260,7 +264,7 @@ export async function sharedList(share: Row, parentId: string | null): Promise<L
   if ((await find(folderId)).kind !== "folder") throw new HttpError(400, "Kein Ordner");
   const items = await children(folderId);
   // Whether something inside is shared again is the owner's business.
-  return { path, access: "view", items: items.map((node) => ({ ...node, parentId: relativeParent(share, node), shared: false })) };
+  return { path, access: "view", agent: false, items: items.map((node) => ({ ...node, parentId: relativeParent(share, node), shared: false })) };
 }
 
 export async function sharedDetails(share: Row, id: string): Promise<FileDetails> {

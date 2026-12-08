@@ -549,7 +549,7 @@ heading("11. Nutzer entfernen: der Admin übernimmt die Dateien");
   check("Doras Sitzung ist ungültig", (await dora.root()).status === 401);
 }
 
-heading("12. MCP-Server: Claude sieht genau, was die Person sieht, und ändert nichts");
+heading("12. MCP-Server: Claude sieht genau, was die Person sieht, und schreibt nur in den Agents-Ordner");
 {
   const MCP = `${BASE}/api/mcp`;
   const REDIRECT = "http://127.0.0.1:33418/callback";
@@ -602,7 +602,7 @@ heading("12. MCP-Server: Claude sieht genau, was die Person sieht, und ändert n
    * The whole flow Claude Code runs: discovery, registration, sign-in on /login with the mailed code,
    * consent on /zugriff, code for token. Returns the access token or throws with the step that failed.
    */
-  async function connect(email, { resource = MCP } = {}) {
+  async function connect(email, { resource = MCP, scope = "files:read agent-folder:write offline_access" } = {}) {
     const challenge = await mcp(null, "initialize");
     const metadataUrl = /resource_metadata="([^"]+)"/.exec(challenge.headers["www-authenticate"] ?? "")?.[1];
     if (challenge.status !== 401 || !metadataUrl) throw new Error(`MCP ohne Token: HTTP ${challenge.status}, kein resource_metadata`);
@@ -624,7 +624,7 @@ heading("12. MCP-Server: Claude sieht genau, was die Person sieht, und ändert n
       response_type: "code",
       client_id: client.client_id,
       redirect_uri: REDIRECT,
-      scope: "files:read offline_access",
+      scope,
       state: "s1",
       code_challenge: base64url(createHash("sha256").update(verifier).digest()),
       code_challenge_method: "S256",
@@ -684,8 +684,15 @@ heading("12. MCP-Server: Claude sieht genau, was die Person sieht, und ändert n
 
   const tools = await mcp(tokens[ANNA], "tools/list");
   const toolNames = (tools.data?.result?.tools ?? []).map((tool) => tool.name).sort();
-  check("Es gibt nur lesende Werkzeuge und das Prüfen ohne Speichern", toolNames.join(",") === "find_files,get_file,list_folder,read_file,validate_file", toolNames.join(", ") || JSON.stringify(tools.data));
-  check("Alle als nur lesend markiert", (tools.data?.result?.tools ?? []).every((tool) => tool.annotations?.readOnlyHint === true));
+  check(
+    "Es gibt lesende Werkzeuge, das Prüfen ohne Speichern und das Hochladen in den Agents-Ordner",
+    toolNames.join(",") === "find_files,get_file,list_folder,read_file,upload_file,validate_file",
+    toolNames.join(", ") || JSON.stringify(tools.data),
+  );
+  check(
+    "Alle außer upload_file als nur lesend markiert",
+    (tools.data?.result?.tools ?? []).every((tool) => tool.annotations?.readOnlyHint === (tool.name !== "upload_file")),
+  );
   const hello = (await mcp(tokens[ANNA], "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } })).data?.result;
   check("Der Server meldet sich als E-Invoice Validator", hello?.serverInfo?.name === "e-invoice-validator" && hello?.instructions?.includes("in E-Invoice Validator:"), JSON.stringify(hello?.serverInfo));
 
@@ -741,6 +748,85 @@ heading("12. MCP-Server: Claude sieht genau, was die Person sieht, und ändert n
     const noToken = await mcp(null, "tools/call", { name: "validate_file", arguments: { content: xml } });
     check("validate_file ohne Token → 401", noToken.status === 401, `HTTP ${noToken.status}`);
   }
+  {
+    // Ben has a folder called "Agents" of his own already; it must stay an ordinary folder.
+    const bensAgents = await must(await ben.folder(null, "Agents"), "Ordner »Agents« bei Ben anlegen");
+    const xml = invoice("agent-rechnung.xml");
+    const first = await callTool(tokens[ANNA], "upload_file", { name: "agent-rechnung.xml", content: xml });
+    check(
+      "Anna: upload_file legt die Datei im Ordner »Agents« ab und liefert den Prüfbericht",
+      first.value?.file?.name === "agent-rechnung.xml" && first.value?.folder === "Agents" && !!first.value?.file?.status && first.value?.validation?.findings?.length > 0,
+      first.error ?? JSON.stringify(first.value).slice(0, 200),
+    );
+    const top = await anna.root();
+    const agents = (top.data?.items ?? []).filter((item) => item.agent);
+    check("Annas oberste Ebene hat genau einen Agents-Ordner", agents.length === 1 && agents[0].name === "Agents" && agents[0].id === first.value?.folderId, JSON.stringify(agents));
+    const agentsId = agents[0]?.id;
+    const inside = await anna.list(agentsId);
+    check("In der App liegt die Datei darin, und die Liste weiß, dass sie im Agents-Ordner ist", inside.data?.agent === true && names(inside).includes("agent-rechnung.xml"), JSON.stringify(inside.data).slice(0, 200));
+    const again = await callTool(tokens[ANNA], "upload_file", { name: "agent-rechnung.xml", contentBase64: Buffer.from(xml).toString("base64") });
+    check("Gleicher Name ohne onDuplicate → »agent-rechnung (2).xml«, im selben Ordner", again.value?.file?.name === "agent-rechnung (2).xml" && again.value?.folderId === agentsId, again.error ?? JSON.stringify(again.value).slice(0, 200));
+    const replaced = await callTool(tokens[ANNA], "upload_file", { name: "agent-rechnung.xml", content: xml.replace("<ram:TypeCode>380", "<ram:TypeCode>381"), onDuplicate: "replace" });
+    const afterReplace = names(await anna.list(agentsId)).sort();
+    check(
+      "onDuplicate »replace« ersetzt die erste Datei, behält ihre ID und legt keine dritte an",
+      replaced.value?.file?.id === first.value?.file?.id && afterReplace.join(",") === "agent-rechnung (2).xml,agent-rechnung.xml",
+      replaced.error ?? afterReplace.join(", "),
+    );
+    const content = await callTool(tokens[ANNA], "read_file", { fileId: first.value?.file?.id });
+    check("read_file liefert den ersetzten Inhalt", content.value?.text?.includes("<ram:TypeCode>381"), content.error ?? "alter Inhalt");
+    check("Nach drei Uploads gibt es immer noch genau einen Agents-Ordner", (await anna.root()).data?.items?.filter((item) => item.agent).length === 1);
+    const badName = await mcp(tokens[ANNA], "tools/call", { name: "upload_file", arguments: { name: "../boese.xml", content: xml } });
+    check("Ein Name mit / wird abgelehnt", badName.data?.result?.isError === true || !!badName.data?.error, JSON.stringify(badName.data).slice(0, 200));
+    check("… und nichts abgelegt", !names(await anna.list(agentsId)).some((name) => name.includes("boese")));
+    const csv = await callTool(tokens[ANNA], "upload_file", { name: "liste.csv", content: "a;b\n1;2\n" });
+    check("Eine CSV lässt sich hochladen wie in der App, ohne Prüfung", csv.value?.file?.type === "csv" && csv.value?.validation === null, csv.error ?? JSON.stringify(csv.value).slice(0, 200));
+
+    const forBen = await callTool(tokens[BEN], "upload_file", { name: "ben-agent.xml", content: invoice("ben-agent.xml") });
+    const benTop = (await ben.root()).data?.items ?? [];
+    const benAgents = benTop.find((item) => item.agent);
+    check(
+      "Ben hat schon einen Ordner »Agents«: sein Agents-Ordner heißt »Agents (2)«, der alte bleibt ein normaler Ordner",
+      benAgents?.name === "Agents (2)" && forBen.value?.folderId === benAgents?.id && benTop.find((item) => item.id === bensAgents.id)?.agent === false,
+      forBen.error ?? JSON.stringify(benTop.map((item) => [item.name, item.agent])),
+    );
+    const benSees = await callTool(tokens[BEN], "get_file", { fileId: first.value?.file?.id });
+    check("Ben sieht Annas hochgeladene Datei nicht", benSees.error === "Nicht gefunden", benSees.error ?? "sichtbar");
+    check("Ben listet Annas Agents-Ordner nicht", (await ben.list(agentsId)).status === 404);
+
+    const sub = await must(await anna.folder(agentsId, "Unterordner"), "Unterordner im Agents-Ordner anlegen");
+    for (const [label, response] of [
+      ["Agents-Ordner mit Ben teilen", await anna.grant(agentsId, BEN_ID, false)],
+      ["Agents-Ordner mit allen teilen", await anna.grant(agentsId, null, false)],
+      ["Datei darin mit Ben teilen", await anna.grant(first.value?.file?.id, BEN_ID, true)],
+      ["Unterordner darin mit allen teilen", await anna.grant(sub.id, null, false)],
+      ["Link auf den Agents-Ordner", await anna.createLink(agentsId, "extern@demo.test")],
+      ["Link auf eine Datei darin", await anna.createLink(first.value?.file?.id, "extern@demo.test")],
+    ]) {
+      check(`${label} → 400`, response.status === 400 && /Agents-Ordner/.test(response.data?.error ?? ""), `HTTP ${response.status} ${JSON.stringify(response.data)}`);
+    }
+    check("Danach ist nichts davon geteilt", (await anna.permissions(agentsId)).data?.length === 0 && (await anna.linkShares(agentsId)).data?.length === 0);
+    const movedAway = await anna.move([agentsId], privat.id);
+    check("Agents-Ordner in »Anna privat« verschieben → 400", movedAway.status === 400, `HTTP ${movedAway.status}`);
+    const sharedIn = await anna.move([alle.id], agentsId);
+    check("Geteilten Ordner »Anna für alle« in den Agents-Ordner verschieben → 400", sharedIn.status === 400, `HTTP ${sharedIn.status}`);
+    const loose = await must(await anna.upload(null, "zum-agents-ordner.xml"), "Hochladen");
+    check("Eine ungeteilte Datei lässt sich hineinschieben", (await anna.move([loose.id], agentsId)).status === 200);
+    check("… und wieder heraus", (await anna.move([loose.id], null)).status === 200);
+    check("Draußen lässt sie sich wieder teilen", (await anna.grant(loose.id, BEN_ID, false)).status === 200);
+    await must(await anna.remove([loose.id]), "Aufräumen");
+
+    const readOnly = await connect(CARLA, { scope: "files:read offline_access" }).catch((error) => {
+      check("Carla verbindet sich nur zum Lesen", false, error.message);
+      return null;
+    });
+    if (readOnly) {
+      const refused = await callTool(readOnly, "upload_file", { name: "carla.xml", content: xml });
+      check("Ohne Scope agent-folder:write lehnt upload_file ab und sagt, wie es geht", /neu und erlaube/.test(refused.error ?? ""), refused.error ?? JSON.stringify(refused.value));
+      check("… und Carla hat keinen Agents-Ordner", !((await carla.root()).data?.items ?? []).some((item) => item.agent));
+      check("Lesen geht mit dieser Verbindung weiter", Array.isArray((await callTool(readOnly, "list_folder")).value?.items));
+    }
+  }
   for (const [label, token, fileId] of [
     ["Anna liest Bens private Datei nicht", tokens[ANNA], benFile.id],
     ["Carla liest »Anna für Ben« nicht", tokens[CARLA], fuerBenFile.id],
@@ -795,6 +881,7 @@ if (failed.length) {
 console.log(`
 \x1b[1mSelbst durchklicken\x1b[0m (${BASE}, Anmeldecode jeweils 000000, am besten je Person ein privates Fenster):
   ${ANNA}   fünf Ordner, darunter »Anna Eingang«, in den eine Person außerhalb über einen Link hochgeladen hat. Rechtsklick auf »Anna für alle (ansehen)« → Teilen zeigt »Alle Nutzer: Ansehen«.
+                  Dazu »Agents« mit Roboter-Symbol und den Dateien, die Claude hochgeladen hat; dort gibt es kein Teilen.
   ${BEN}    »Ben privat«, zweimal »Jahresordner 2025« (seiner, Annas) und Annas geteilte Ordner mit ihrer Adresse daneben. In »Anna für Ben« darf er
                   hochladen, in »Anna für alle« steht »Nur ansehen« und es gibt keinen Hochladen-Knopf.
   ${CARLA}  »Anna für alle (ansehen)«, Annas »Jahresordner 2025« und »Dora Projekt« (geteilt von der entfernten Dora, jetzt dem Admin).

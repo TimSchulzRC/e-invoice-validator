@@ -15,9 +15,13 @@ import { statusOf, validate } from "./validate";
  *
  * Calls for signed-in users take the user's id first and check access themselves. Calls without it
  * (children, details, content, pathTo, tree) are for public links, which check access in shares.ts.
+ *
+ * Each user can have one Agents folder (node.agent) at their top level, where MCP clients upload.
+ * Neither it nor anything inside it can be shared, by permission or by link, and it never moves, so
+ * nothing above it can share it either. Only its owner ever sees what is inside.
  */
 
-const COLUMNS = ["node.id", "node.parent_id", "node.kind", "node.name", "node.size", "node.type", "node.status", "node.updated_at", "node.owner_id", "node.created_by", "node.uploaded_by"] as const;
+const COLUMNS = ["node.id", "node.parent_id", "node.kind", "node.name", "node.size", "node.type", "node.status", "node.updated_at", "node.owner_id", "node.created_by", "node.uploaded_by", "node.agent"] as const;
 /** Only the profile of the stored report, so listings don't load whole reports. */
 const PROFILE = sql<string | null>`node.report->>'profile'`.as("profile");
 type Row = {
@@ -33,6 +37,7 @@ type Row = {
   owner_id: string;
   created_by: string | null;
   uploaded_by: string | null;
+  agent: boolean;
   owner_email?: string | null;
   shared?: boolean;
   /** The strongest permission the user holds on this very node: true edit, false view, null none. */
@@ -83,6 +88,7 @@ export function toNode(row: Row): Node {
     owner: null,
     uploadedBy: null,
     uploadedByYou: false,
+    agent: row.agent,
   };
 }
 
@@ -100,8 +106,11 @@ function toUserNode(row: Row, userId: string, inherited: Access | null): Node {
   };
 }
 
-export async function find(id: string) {
-  const row = await db().selectFrom("node").selectAll().where("id", "=", id).executeTakeFirst();
+/** Kysely or a transaction, for checks that must run on the connection of a turn (see ownerTurn). */
+type Executor = ReturnType<typeof db>;
+
+export async function find(id: string, executor: Executor = db()) {
+  const row = await executor.selectFrom("node").selectAll().where("id", "=", id).executeTakeFirst();
   if (!row) throw new HttpError(404, NOT_FOUND);
   return row;
 }
@@ -110,8 +119,8 @@ export async function find(id: string) {
 const forUser = (userId: string) => sql<boolean>`(permission.user_id = ${userId} or permission.user_id is null)`;
 
 /** What the user may do with this node: owner, else the strongest share on it or any folder above it. */
-export async function accessTo(userId: string, id: string) {
-  const row = await find(id);
+export async function accessTo(userId: string, id: string, executor: Executor = db()) {
+  const row = await find(id, executor);
   if (row.owner_id === userId) return { row, access: "owner" as Access };
   const { rows } = await sql<{ can_edit: boolean | null }>`
     with recursive up as (
@@ -120,7 +129,7 @@ export async function accessTo(userId: string, id: string) {
       select n.id, n.parent_id from node n join up on n.id = up.parent_id
     ) cycle id set is_cycle using visited
     select bool_or(permission.can_edit) as can_edit from up join permission on permission.node_id = up.id and ${forUser(userId)}
-  `.execute(db());
+  `.execute(executor);
   return { row, access: grantOf(rows[0]?.can_edit) };
 }
 
@@ -134,8 +143,8 @@ const DENIED: Record<Access, string> = {
  * Throws unless the user has at least the given access. Without any access the node does not exist
  * for them (404), so ids of other people's files reveal nothing.
  */
-export async function requireAccess(userId: string, id: string, need: Access) {
-  const result = await accessTo(userId, id);
+export async function requireAccess(userId: string, id: string, need: Access, executor: Executor = db()) {
+  const result = await accessTo(userId, id, executor);
   if (!result.access) throw new HttpError(404, NOT_FOUND);
   if (RANK[result.access] < RANK[need]) throw new HttpError(403, DENIED[need]);
   return { row: result.row, access: result.access };
@@ -145,18 +154,18 @@ export async function requireAccess(userId: string, id: string, need: Access) {
  * Renaming, moving and deleting change the folder a node lies in, so they need edit rights on that
  * folder. Someone a folder is shared with can work inside it but cannot rename or remove the folder itself.
  */
-async function requireChange(userId: string, id: string) {
-  const { row, access } = await requireAccess(userId, id, "view");
+async function requireChange(userId: string, id: string, executor: Executor = db()) {
+  const { row, access } = await requireAccess(userId, id, "view", executor);
   if (access === "owner") return row;
-  const parent = row.parent_id ? await accessTo(userId, row.parent_id) : null;
+  const parent = row.parent_id ? await accessTo(userId, row.parent_id, executor) : null;
   if (!parent?.access || RANK[parent.access] < RANK.edit) throw new HttpError(403, row.parent_id ? DENIED.edit : DENIED.owner);
   return row;
 }
 
 /** The folder new things go into, and who will own them. null is the user's own top level. */
-async function target(userId: string, parentId: string | null) {
+async function target(userId: string, parentId: string | null, executor: Executor = db()) {
   if (parentId === null) return { ownerId: userId };
-  const { row } = await requireAccess(userId, parentId, "edit");
+  const { row } = await requireAccess(userId, parentId, "edit", executor);
   if (row.kind !== "folder") throw new HttpError(400, "Ziel ist kein Ordner");
   return { ownerId: row.owner_id };
 }
@@ -236,11 +245,69 @@ async function top(userId: string): Promise<Node[]> {
 }
 
 export async function list(userId: string, parentId: string | null): Promise<Listing> {
-  if (parentId === null) return { path: [], access: "owner", items: await top(userId) };
+  if (parentId === null) return { path: [], access: "owner", agent: false, items: await top(userId) };
   const { row, access } = await requireAccess(userId, parentId, "view");
   if (row.kind !== "folder") throw new HttpError(400, "Ziel ist kein Ordner");
   const found = await rows(userId).where("node.parent_id", "=", parentId).execute();
-  return { path: await visiblePath(userId, parentId, row.owner_id), access, items: found.map((child) => toUserNode(child, userId, access)) };
+  return {
+    path: await visiblePath(userId, parentId, row.owner_id),
+    access,
+    agent: await inAgentFolder(parentId),
+    items: found.map((child) => toUserNode(child, userId, access)),
+  };
+}
+
+/** The name the Agents folder gets when it is created. The owner may rename it; it stays the Agents folder. */
+const AGENT_FOLDER_NAME = "Agents";
+
+/** Whether the node is an Agents folder or lies inside one. */
+export async function inAgentFolder(id: string, executor: Executor = db()): Promise<boolean> {
+  const { rows: found } = await sql<{ inside: boolean | null }>`
+    with recursive up as (
+      select id, parent_id, agent from node where id = ${id}
+      union all
+      select n.id, n.parent_id, n.agent from node n join up on n.id = up.parent_id
+    ) cycle id set is_cycle using visited
+    select bool_or(agent) as inside from up
+  `.execute(executor);
+  return found[0]?.inside ?? false;
+}
+
+/** For sharing with colleagues and by link: nothing in an Agents folder may leave its owner. Run it in ownerTurn. */
+export async function requireShareable(id: string, executor: Executor) {
+  if (await inAgentFolder(id, executor)) throw new HttpError(400, "Der Agents-Ordner und was darin liegt lassen sich nicht teilen");
+}
+
+/**
+ * Moves and new shares in one person's files take turns. Checks that depend on where a node lies
+ * (not into itself, nothing shared into the Agents folder) run inside the turn, so a move running
+ * at the same time cannot make them stale before the write.
+ */
+export function ownerTurn<T>(ownerId: string, run: (trx: Executor) => Promise<T>): Promise<T> {
+  return db()
+    .transaction()
+    .execute(async (trx) => {
+      await sql`select pg_advisory_xact_lock(hashtext(${`move:${ownerId}`}))`.execute(trx);
+      return run(trx);
+    });
+}
+
+/** The user's Agents folder, created at their top level the first time it is needed. */
+export async function agentFolder(userId: string): Promise<string> {
+  return db()
+    .transaction()
+    .execute(async (trx) => {
+      // Two uploads at once must not both find no folder and create two.
+      await sql`select pg_advisory_xact_lock(hashtext(${`agent:${userId}`}))`.execute(trx);
+      const existing = await trx.selectFrom("node").select("id").where("owner_id", "=", userId).where("agent", "=", true).executeTakeFirst();
+      if (existing) return existing.id;
+      const { id } = await trx
+        .insertInto("node")
+        .values({ parent_id: null, kind: "folder", name: await freeName(null, userId, AGENT_FOLDER_NAME, trx), created_by: userId, owner_id: userId, agent: true })
+        .returning("id")
+        .executeTakeFirstOrThrow();
+      return id;
+    });
 }
 
 /**
@@ -523,6 +590,16 @@ export async function validateUnstored(bytes: Uint8Array, name: string): Promise
   });
 }
 
+/**
+ * Stores a file an MCP client passes in, for the tool upload_file. It always goes into the user's
+ * Agents folder, never anywhere else, and is validated like any upload.
+ */
+export async function uploadToAgentFolder(userId: string, bytes: Uint8Array<ArrayBuffer>, name: string, mode: DuplicateMode): Promise<FileDetails> {
+  const folderId = await agentFolder(userId);
+  const node = await upload(userId, folderId, new File([bytes], name), mode);
+  return fileFor(userId, node.id);
+}
+
 export async function rename(userId: string, id: string, name: string): Promise<Node> {
   await requireChange(userId, id);
   await db().updateTable("node").set({ name, updated_at: new Date() }).where("id", "=", id).execute();
@@ -537,25 +614,46 @@ export async function move(userId: string, ids: string[], parentId: string | nul
   const moved = await Promise.all(ids.map((id) => requireChange(userId, id)));
   const { ownerId } = await target(userId, parentId);
   if (moved.some((row) => row.owner_id !== ownerId)) throw new HttpError(400, "Verschieben geht nur innerhalb derselben Ablage");
+  // Inside another folder it would be shared along with that folder.
+  if (moved.some((row) => row.agent)) throw new HttpError(400, "Der Agents-Ordner bleibt auf der obersten Ebene");
   // Moves in one person's files take turns, and the check that a folder does not go into itself or
   // one of its subfolders runs inside the turn. Two moves at once (A into B, B into A) would
   // otherwise both pass the check and leave a cycle.
-  await db()
-    .transaction()
-    .execute(async (trx) => {
-      await sql`select pg_advisory_xact_lock(hashtext(${`move:${ownerId}`}))`.execute(trx);
-      const { rows: up } = await sql<{ id: string }>`
-        with recursive up as (
-          select id, parent_id from node where id = ${parentId}
-          union all
-          select n.id, n.parent_id from node n join up on n.id = up.parent_id
-        ) cycle id set is_cycle using visited
-        select id from up
-      `.execute(trx);
-      const ancestors = new Set(up.map((row) => row.id));
-      if (ids.some((id) => ancestors.has(id))) throw new HttpError(400, "Ein Ordner kann nicht in sich selbst verschoben werden");
-      await trx.updateTable("node").set({ parent_id: parentId }).where("id", "in", ids).execute();
-    });
+  await ownerTurn(ownerId, async (trx) => {
+    // Checked again in the turn: a move that ran meanwhile may have changed where these lie.
+    // On the turn's connection: waiting for another one while holding the lock could exhaust the pool.
+    for (const id of ids) await requireChange(userId, id, trx);
+    if ((await target(userId, parentId, trx)).ownerId !== ownerId) throw new HttpError(400, "Verschieben geht nur innerhalb derselben Ablage");
+    // Whatever is shared would stay shared inside the Agents folder.
+    if (parentId !== null && (await inAgentFolder(parentId, trx)) && (await hasShares(ids, trx))) {
+      throw new HttpError(400, "Geteiltes lässt sich nicht in den Agents-Ordner verschieben");
+    }
+    const { rows: up } = await sql<{ id: string }>`
+      with recursive up as (
+        select id, parent_id from node where id = ${parentId}
+        union all
+        select n.id, n.parent_id from node n join up on n.id = up.parent_id
+      ) cycle id set is_cycle using visited
+      select id from up
+    `.execute(trx);
+    const ancestors = new Set(up.map((row) => row.id));
+    if (ids.some((id) => ancestors.has(id))) throw new HttpError(400, "Ein Ordner kann nicht in sich selbst verschoben werden");
+    await trx.updateTable("node").set({ parent_id: parentId }).where("id", "in", ids).execute();
+  });
+}
+
+/** Whether any of the given nodes or anything below them is shared with colleagues or by a link that still works. */
+async function hasShares(ids: string[], executor: Executor): Promise<boolean> {
+  const { rows: found } = await sql<{ shared: boolean }>`
+    with recursive down as (
+      select id from node where id = any(${ids}::uuid[])
+      union all
+      select n.id from node n join down on n.parent_id = down.id
+    ) cycle id set is_cycle using visited
+    select exists (select 1 from permission where node_id in (select id from down))
+      or exists (select 1 from share where node_id in (select id from down) and (expires_on is null or expires_on >= current_date)) as shared
+  `.execute(executor);
+  return found[0]?.shared ?? false;
 }
 
 /** Every file below the given nodes with its path relative to them, plus the folders (so empty ones survive a zip). */
@@ -629,7 +727,8 @@ export async function handOver(from: { id: string; email: string }, toUserId: st
           .executeTakeFirstOrThrow();
         await trx.updateTable("node").set({ parent_id: folder.id }).where("id", "in", tops.map((row) => row.id)).execute();
       }
-      const owned = await trx.updateTable("node").set({ owner_id: toUserId }).where("owner_id", "=", from.id).returning("id").execute();
+      // The admin has an Agents folder of their own; the one handed over becomes an ordinary folder.
+      const owned = await trx.updateTable("node").set({ owner_id: toUserId, agent: false }).where("owner_id", "=", from.id).returning("id").execute();
       // A share with the new owner on their own files means nothing.
       if (owned.length) await trx.deleteFrom("permission").where("user_id", "=", toUserId).where("node_id", "in", owned.map((row) => row.id)).execute();
     });

@@ -14,6 +14,8 @@ import { checkBucket } from "./storage";
 
 /** What an MCP client asks for: reading what the user sees in the app. */
 export const MCP_SCOPE = "files:read";
+/** Uploading into the user's own Agents folder, which nobody can share. Nothing else gets written. */
+export const AGENT_UPLOAD_SCOPE = "agent-folder:write";
 
 /** The MCP server's address. Access tokens name it as their audience, so they open nothing else. */
 export function mcpUrl() {
@@ -101,7 +103,7 @@ function create() {
         resources: [mcpUrl()],
         clientRegistrationDefaultResources: [mcpUrl()],
         // No OpenID scopes: with them a token would also open Better Auth's userinfo, not only the MCP server.
-        scopes: [MCP_SCOPE, "offline_access"],
+        scopes: [MCP_SCOPE, AGENT_UPLOAD_SCOPE, "offline_access"],
       }),
       nextCookies(),
     ],
@@ -135,11 +137,25 @@ async function adminId(): Promise<string | null> {
   return rows[0]?.id ?? null;
 }
 
+/**
+ * Clients registered before uploads existed may only ask for the scopes of back then, so asking for
+ * the new one would end their sign-in with invalid_scope. They may ask for it now; the user still
+ * decides on the consent page, and their existing tokens keep only what was granted.
+ */
+async function allowAgentUploads() {
+  await pool().query(
+    `update "oauthClient" set scopes = scopes || jsonb_build_array($2::text)
+     where jsonb_typeof(scopes) = 'array' and scopes ? $1 and not scopes ? $2`,
+    [MCP_SCOPE, AGENT_UPLOAD_SCOPE],
+  );
+}
+
 /** Brings the schema up to date and makes sure the first administrator exists. Runs once per process. */
 export function ready(): Promise<void> {
   return (globals.zugferdReady ??= (async () => {
     const { runMigrations } = await getMigrations(auth().options);
     await runMigrations();
+    await allowAgentUploads();
     const { ADMIN_EMAIL, APP_URL } = env();
     console.log(`Public URL: ${APP_URL}`);
     void checkBucket();

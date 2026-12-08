@@ -35,14 +35,16 @@ export const nodeSchema = z.object({
   uploadedBy: z.string().nullable().default(null),
   /** Whether the signed-in user uploaded the file themselves. */
   uploadedByYou: z.boolean().default(false),
+  /** The owner's Agents folder, where MCP clients upload. It and everything inside cannot be shared. */
+  agent: z.boolean().default(false),
 });
 export type Node = z.infer<typeof nodeSchema>;
 
 const crumb = z.object({ id: z.string(), name: z.string() });
 export type Crumb = z.infer<typeof crumb>;
 
-/** access is what the user may do in the listed folder; at the root that is always "owner". */
-export const listingSchema = z.object({ path: z.array(crumb), access: accessSchema.default("view"), items: z.array(nodeSchema) });
+/** access is what the user may do in the listed folder; at the root that is always "owner". agent: the folder is or lies in the Agents folder. */
+export const listingSchema = z.object({ path: z.array(crumb), access: accessSchema.default("view"), agent: z.boolean().default(false), items: z.array(nodeSchema) });
 export type Listing = z.infer<typeof listingSchema>;
 
 export const fileSchema = z.object({ node: nodeSchema, path: z.array(crumb), report: reportSchema.nullable() });
