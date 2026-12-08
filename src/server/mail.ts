@@ -32,7 +32,7 @@ export function sendLoginCode(to: string, code: string) {
     to,
     subject: `${code} ist dein Anmeldecode`,
     heading: "Dein Anmeldecode",
-    body: "Gib diesen Code im ZUGFeRD Viewer ein. Er gilt 10 Minuten.",
+    body: "Gib diesen Code im E-Invoice Validator ein. Er gilt 10 Minuten.",
     code,
   });
 }
@@ -41,9 +41,9 @@ export function sendInvitation(to: string, inviter: string) {
   const url = `${env().APP_URL}/login?email=${encodeURIComponent(to)}`;
   return send({
     to,
-    subject: "Einladung zum ZUGFeRD Viewer",
+    subject: "Einladung zum E-Invoice Validator",
     heading: "Du bist eingeladen",
-    body: `${inviter} hat dich zum ZUGFeRD Viewer eingeladen. Melde dich mit dieser E-Mail-Adresse an.`,
+    body: `${inviter} hat dich zum E-Invoice Validator eingeladen. Melde dich mit dieser E-Mail-Adresse an.`,
     link: { label: "Anmelden", url },
   });
 }

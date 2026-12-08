@@ -25,7 +25,7 @@ const schema = z
     S3_SECRET_ACCESS_KEY: z.string().min(1),
     S3_REGION: z.string().optional(),
     LETTERMINT_TOKEN: z.string().optional(),
-    MAIL_FROM: z.string().default("ZUGFeRD Viewer <noreply@example.com>"),
+    MAIL_FROM: z.string().default("E-Invoice Validator <noreply@example.com>"),
     MICROSOFT_CLIENT_ID: z.string().optional(),
     MICROSOFT_CLIENT_SECRET: z.string().optional(),
     MICROSOFT_TENANT_ID: z.string().optional(),

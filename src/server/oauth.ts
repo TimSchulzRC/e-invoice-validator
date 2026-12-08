@@ -29,7 +29,7 @@ export async function protectedResourceMetadata() {
   await prepared();
   const metadata = await resourceClient().getProtectedResourceMetadata({
     resource: mcpUrl(),
-    resource_name: "ZUGFeRD Viewer",
+    resource_name: "E-Invoice Validator",
     scopes_supported: [MCP_SCOPE, "offline_access"],
     bearer_methods_supported: ["header"],
   });

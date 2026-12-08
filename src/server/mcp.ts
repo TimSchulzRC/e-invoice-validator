@@ -99,9 +99,9 @@ const id = z.uuid();
 
 export function mcpServer(userId: string, email: string) {
   const server = new McpServer(
-    { name: "zugferd-viewer", version: "1.0.0" },
+    { name: "e-invoice-validator", version: "1.0.0" },
     {
-      instructions: `Read-only access to the files of ${email} in ZUGFeRD Viewer: e-invoices (ZUGFeRD/Factur-X PDFs, XRechnung and other CII or UBL XML), IDocs, EDIFACT, CSV, JSON and text files, with the stored result of the Mustang validator for each invoice. You see exactly what this person sees in the app: their own folders and what others shared with them. Nothing in these files can be changed here. Start with list_folder or find_files, then get_file for the validation report and read_file for the content. validate_file checks an invoice you pass in (for example a local file) with the same validator and stores neither the file nor the result.`,
+      instructions: `Read-only access to the files of ${email} in E-Invoice Validator: e-invoices (ZUGFeRD/Factur-X PDFs, XRechnung and other CII or UBL XML), IDocs, EDIFACT, CSV, JSON and text files, with the stored result of the Mustang validator for each invoice. You see exactly what this person sees in the app: their own folders and what others shared with them. Nothing in these files can be changed here. Start with list_folder or find_files, then get_file for the validation report and read_file for the content. validate_file checks an invoice you pass in (for example a local file) with the same validator and stores neither the file nor the result.`,
     },
   );
 
