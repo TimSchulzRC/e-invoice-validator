@@ -6,6 +6,7 @@ import { parseAsString, useQueryStates } from "nuqs";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { EditableName, RenameInput } from "@/components/editable-name";
+import { FileName } from "@/components/file-name";
 import { MoveDialog } from "@/components/move-dialog";
 import { ShareDialog, type Shareable } from "@/components/share-dialog";
 import { Badge } from "@/components/ui/badge";
@@ -16,6 +17,7 @@ import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator,
 import { Logo } from "@/components/logo";
 import { UserMenu } from "@/components/user-menu";
 import { api, download, ownSource } from "@/lib/api";
+import { useColumnWidths, type ColumnWidths } from "@/lib/column-widths";
 import { FILE_TYPE_LABELS } from "@/lib/file-type";
 import type { Node } from "@/lib/nodes";
 import { describeProfile, formatOf } from "@/lib/report";
@@ -29,17 +31,32 @@ const ROOT_NAME = "Rechnungen";
 const MARQUEE_THRESHOLD = 5;
 
 type SortKey = "name" | "format" | "status" | "size" | "updatedAt" | "uploadedBy";
-const COLUMNS: { key: SortKey; label: string; className: string }[] = [
-  { key: "name", label: "Name", className: "" },
-  { key: "format", label: "Format", className: "hidden @xl:flex" },
-  { key: "status", label: "Prüfung", className: "" },
-  { key: "size", label: "Größe", className: "justify-end text-right" },
-  { key: "updatedAt", label: "Geändert", className: "hidden @2xl:flex" },
-  { key: "uploadedBy", label: "Hochgeladen von", className: "hidden @5xl:flex" },
+/** `width` is the default; the user can drag each column wider or narrower. */
+const COLUMNS: { key: SortKey; label: string; className: string; width: string }[] = [
+  { key: "name", label: "Name", className: "", width: "minmax(0,1fr)" },
+  { key: "format", label: "Format", className: "hidden @xl:flex", width: "5.5rem" },
+  { key: "status", label: "Prüfung", className: "", width: "9rem" },
+  { key: "size", label: "Größe", className: "justify-end text-right", width: "5.5rem" },
+  { key: "updatedAt", label: "Geändert", className: "hidden @2xl:flex", width: "10rem" },
+  { key: "uploadedBy", label: "Hochgeladen von", className: "hidden @5xl:flex", width: "15rem" },
 ];
-// The last column holds the sharing button.
+// The track sizes come from CSS variables, see columnVariables. The last column holds the sharing button.
 const GRID =
-  "grid grid-cols-[minmax(0,1fr)_9rem_5.5rem_1.5rem] @xl:grid-cols-[minmax(0,1fr)_5.5rem_9rem_5.5rem_1.5rem] @2xl:grid-cols-[minmax(0,1fr)_5.5rem_9rem_5.5rem_10rem_1.5rem] @5xl:grid-cols-[minmax(0,1fr)_5.5rem_9rem_5.5rem_10rem_15rem_1.5rem] items-center gap-3 px-4";
+  "grid grid-cols-[var(--col-name)_var(--col-status)_var(--col-size)_var(--col-share)] @xl:grid-cols-[var(--col-name)_var(--col-format)_var(--col-status)_var(--col-size)_var(--col-share)] @2xl:grid-cols-[var(--col-name)_var(--col-format)_var(--col-status)_var(--col-size)_var(--col-updatedAt)_var(--col-share)] @5xl:grid-cols-[var(--col-name)_var(--col-format)_var(--col-status)_var(--col-size)_var(--col-updatedAt)_var(--col-uploadedBy)_var(--col-share)] items-center gap-3 px-4";
+const MIN_NAME_WIDTH = 120;
+const MIN_COLUMN_WIDTH = 48;
+const MAX_COLUMN_WIDTH = 1600;
+
+/**
+ * The grid's track sizes: the defaults, or the widths the user dragged. By default the name takes the
+ * space left over. Once any column is dragged, the name keeps its width, the sharing column takes the
+ * rest, and a list wider than the window scrolls sideways.
+ */
+function columnVariables(widths: ColumnWidths): React.CSSProperties {
+  const variables: Record<string, string> = { "--col-share": widths.name ? "minmax(1.5rem,1fr)" : "1.5rem" };
+  for (const column of COLUMNS) variables[`--col-${column.key}`] = widths[column.key] ? `${widths[column.key]}px` : column.width;
+  return variables;
+}
 
 /** Who uploaded a file, as the list names it. */
 function uploaderLabel(node: Node): string | null {
@@ -76,7 +93,7 @@ function formatLabel(node: Node): string | null {
 export function FormatCell({ node }: { node: Node }) {
   const format = formatLabel(node);
   return (
-    <div className="hidden whitespace-nowrap @xl:block" title={describeProfile(node.profile)?.name}>
+    <div className="hidden truncate @xl:block" title={describeProfile(node.profile)?.name}>
       {node.kind === "file" && (format ?? <span className="text-muted-foreground">–</span>)}
     </div>
   );
@@ -92,6 +109,7 @@ export function FileManager() {
   const [anchor, setAnchor] = useState<string | null>(null);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [sort, setSort] = useState<{ key: SortKey; descending: boolean }>({ key: "name", descending: false });
+  const [widths, setWidth] = useColumnWidths();
   const [deleting, setDeleting] = useState<Node[] | null>(null);
   const [moving, setMoving] = useState<Node[] | null>(null);
   const [sharing, setSharing] = useState<Shareable | null>(null);
@@ -232,6 +250,38 @@ export function FileManager() {
     window.addEventListener("keydown", listener);
     return () => window.removeEventListener("keydown", listener);
   }, []);
+
+  /** Drags a column's right edge. The pointer capture keeps the drag going when the pointer leaves the header. */
+  const startResize = (key: SortKey, event: React.PointerEvent<HTMLElement>) => {
+    if (event.button !== 0) return;
+    // Neither a selection rectangle nor a text selection.
+    event.stopPropagation();
+    event.preventDefault();
+    const handle = event.currentTarget;
+    const startX = event.clientX;
+    const startWidth = handle.parentElement!.getBoundingClientRect().width;
+    const min = key === "name" ? MIN_NAME_WIDTH : MIN_COLUMN_WIDTH;
+    // Once another column moves, the name keeps its width, so a wider column makes the list scroll instead of squeezing the name.
+    let freezeName = key !== "name" && !widths.name ? handle.closest("[role=row]")!.firstElementChild!.getBoundingClientRect().width : null;
+    let dragging = false;
+    const move = (moved: PointerEvent) => {
+      // A click, or a double-click that resets the column, may wobble up or down but changes nothing.
+      if (!dragging && moved.clientX === startX) return;
+      dragging = true;
+      if (freezeName !== null) {
+        setWidth("name", Math.round(Math.max(MIN_NAME_WIDTH, freezeName)));
+        freezeName = null;
+      }
+      setWidth(key, Math.round(Math.min(MAX_COLUMN_WIDTH, Math.max(min, startWidth + moved.clientX - startX))));
+    };
+    const stop = () => {
+      handle.removeEventListener("pointermove", move);
+      handle.removeEventListener("lostpointercapture", stop);
+    };
+    handle.setPointerCapture(event.pointerId);
+    handle.addEventListener("pointermove", move);
+    handle.addEventListener("lostpointercapture", stop);
+  };
 
   const startMarquee = (event: React.PointerEvent) => {
     // Touch scrolls the list; the rectangle is for the mouse. Names and controls keep their own drag and click.
@@ -489,23 +539,11 @@ export function FileManager() {
           }
         >
           {marquee && <div aria-hidden className="pointer-events-none absolute z-20 rounded-sm border border-primary/60 bg-primary/10" style={marquee} />}
-          <div className="@container mx-auto w-full max-w-6xl">
-          <div role="row" className={cn(GRID, "sticky top-0 z-10 h-9 border-b bg-background text-xs text-muted-foreground")}>
-            {COLUMNS.map((column) => {
-              const sortButton = (
-                <button
-                  key={column.key}
-                  type="button"
-                  onClick={() => setSort((current) => ({ key: column.key, descending: current.key === column.key && !current.descending }))}
-                  className={cn("flex items-center gap-1 hover:text-foreground", column.className)}
-                >
-                  {column.label}
-                  {sort.key === column.key && (sort.descending ? <ArrowDown className="size-3" /> : <ArrowUp className="size-3" />)}
-                </button>
-              );
-              if (column.key !== "name") return sortButton;
-              return (
-                <div key={column.key} className="flex min-w-0 items-center gap-2.5">
+          <div className="@container mx-auto w-full max-w-6xl" style={columnVariables(widths)}>
+          <div role="row" className={cn(GRID, "sticky top-0 z-10 h-9 border-b bg-background text-xs text-muted-foreground", widths.name && "min-w-max")}>
+            {COLUMNS.map((column) => (
+              <div key={column.key} className={cn("relative flex min-w-0 items-center self-stretch", column.key === "name" && "gap-2.5", column.className)}>
+                {column.key === "name" && (
                   <Checkbox
                     checked={items.length > 0 && selection.length === items.length}
                     indeterminate={selection.length > 0 && selection.length < items.length}
@@ -515,10 +553,29 @@ export function FileManager() {
                     onClick={(event) => event.stopPropagation()}
                     onCheckedChange={(checked) => setSelected(checked ? new Set(items.map((item) => item.id)) : new Set())}
                   />
-                  {sortButton}
-                </div>
-              );
-            })}
+                )}
+                <button
+                  type="button"
+                  onClick={() => setSort((current) => ({ key: column.key, descending: current.key === column.key && !current.descending }))}
+                  className="flex min-w-0 items-center gap-1 hover:text-foreground"
+                >
+                  <span className="truncate">{column.label}</span>
+                  {sort.key === column.key && (sort.descending ? <ArrowDown className="size-3 shrink-0" /> : <ArrowUp className="size-3 shrink-0" />)}
+                </button>
+                {/* Sits in the gap to the next column. */}
+                <div
+                  aria-hidden
+                  title="Ziehen ändert die Breite, Doppelklick setzt sie zurück"
+                  onPointerDown={(event) => startResize(column.key, event)}
+                  onClick={(event) => event.stopPropagation()}
+                  onDoubleClick={(event) => {
+                    event.stopPropagation();
+                    setWidth(column.key, null);
+                  }}
+                  className="absolute top-0 -right-3 z-10 h-full w-3 cursor-col-resize touch-none after:absolute after:inset-y-2 after:left-1/2 after:w-px after:bg-border hover:after:bg-primary"
+                />
+              </div>
+            ))}
             <span className="sr-only">Freigabe</span>
           </div>
 
@@ -544,6 +601,7 @@ export function FileManager() {
                 className={cn(
                   GRID,
                   "h-10 cursor-pointer border-b text-sm select-none",
+                  widths.name && "min-w-max",
                   isSelected ? "bg-primary/10" : "hover:bg-muted/50",
                   dropTarget === key && "bg-primary/10 ring-2 ring-primary ring-inset",
                 )}
@@ -585,21 +643,21 @@ export function FileManager() {
                       }}
                     />
                   ) : (
-                    <span className="truncate">{node.name}</span>
+                    <FileName name={node.name} />
                   )}
                   </div>
                 </div>
                 <FormatCell node={node} />
-                <div className="flex items-center gap-1.5 whitespace-nowrap">
+                <div className="flex min-w-0 items-center gap-1.5 overflow-hidden whitespace-nowrap">
                   {status && (
                     <>
-                      <status.icon className={cn("size-4 shrink-0", status.color)} /> {status.label}
+                      <status.icon className={cn("size-4 shrink-0", status.color)} /> <span className="truncate">{status.label}</span>
                     </>
                   )}
-                  {node.kind === "file" && !status && <span className="text-muted-foreground">{node.type === "invoice" ? "Nicht geprüft" : "–"}</span>}
+                  {node.kind === "file" && !status && <span className="truncate text-muted-foreground">{node.type === "invoice" ? "Nicht geprüft" : "–"}</span>}
                 </div>
-                <div className="text-right text-muted-foreground tabular-nums">{node.size !== null && formatSize(node.size)}</div>
-                <div className="hidden whitespace-nowrap text-muted-foreground @2xl:block">{dateFormat.format(new Date(node.updatedAt))}</div>
+                <div className="truncate text-right text-muted-foreground tabular-nums">{node.size !== null && formatSize(node.size)}</div>
+                <div className="hidden truncate text-muted-foreground @2xl:block">{dateFormat.format(new Date(node.updatedAt))}</div>
                 <div className="hidden truncate text-muted-foreground @5xl:block" title={node.uploadedBy ?? undefined}>
                   {node.kind === "file" && (uploaderLabel(node) ?? "–")}
                 </div>
