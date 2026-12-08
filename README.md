@@ -1,6 +1,6 @@
 <img src="src/app/icon.svg" width="64" height="64" alt="">
 
-# zugferd-viewer
+# E-Invoice Validator
 
 Ablage und Prüfung für ZUGFeRD-, Factur-X- und XRechnung-Dateien (PDF oder XML), dazu Peppol-UBL-Rechnungen für die Slowakei.
 
@@ -40,7 +40,7 @@ Coolify erzeugt selbst: die öffentliche URL (`SERVICE_URL_WEB`), das Datenbankp
 | `S3_REGION` | nein | Standard `us-east-1`, bei Hetzner der Standort aus dem Endpunkt |
 | `PUBLIC_URL` | nein | Nur bei mehreren Domains: die Adresse, über die Nutzer die App öffnen |
 | `LETTERMINT_TOKEN` | ja | Sending-Token des Lettermint-Projekts |
-| `MAIL_FROM` | ja | z. B. `ZUGFeRD Viewer <rechnungen@example.com>`, die Domain muss bei Lettermint verifiziert sein |
+| `MAIL_FROM` | ja | z. B. `E-Invoice Validator <rechnungen@example.com>`, die Domain muss bei Lettermint verifiziert sein |
 | `MICROSOFT_CLIENT_ID`, `MICROSOFT_CLIENT_SECRET`, `MICROSOFT_TENANT_ID` | nein | Schaltet „Mit Microsoft anmelden“ frei, sobald alle drei gesetzt sind |
 
 ### Microsoft-Anmeldung
@@ -117,10 +117,10 @@ Das Skript schreibt die Datei neu, also immer alle Beschreibungen angeben.
 Unter `/api/mcp` läuft ein MCP-Server (Streamable HTTP), über den Claude Code die Ablage lesen kann. In der App selbst taucht er nirgends auf; wer ihn nutzen will, braucht die Adresse.
 
 ```sh
-claude mcp add --transport http zugferd https://<domain>/api/mcp
+claude mcp add --transport http e-invoice-validator https://<domain>/api/mcp
 ```
 
-Danach in Claude Code `/mcp` aufrufen und „zugferd“ anmelden. Der Browser öffnet die Anmeldung der App, danach fragt `/zugriff`, ob Claude Code lesen darf. Claude Code bekommt ein Token, das nur für `/api/mcp` gilt, 1 Stunde läuft und sich 30 Tage lang erneuern lässt.
+Danach in Claude Code `/mcp` aufrufen und „e-invoice-validator“ anmelden. Der Browser öffnet die Anmeldung der App, danach fragt `/zugriff`, ob Claude Code lesen darf. Claude Code bekommt ein Token, das nur für `/api/mcp` gilt, 1 Stunde läuft und sich 30 Tage lang erneuern lässt.
 
 | Werkzeug | Was es liefert |
 | --- | --- |

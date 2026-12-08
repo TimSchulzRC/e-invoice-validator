@@ -1,5 +1,6 @@
 # Local development only: validator, Postgres and an S3 stand-in (S3Mock, forgets its files on restart), reachable on localhost.
 # Production uses compose.yaml, which has no S3 container and publishes no ports.
+# The project name predates the rename to E-Invoice Validator. Docker names the volumes after it, so a new name would start with an empty database.
 name: zugferd-viewer-dev
 services:
   validator:

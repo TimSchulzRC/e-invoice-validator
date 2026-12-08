@@ -57,7 +57,7 @@ export function Consent() {
     <main className="flex flex-1 items-center justify-center p-6">
       <div className="w-full max-w-sm space-y-6">
         <h1 className="flex items-center gap-3 font-heading text-2xl font-semibold">
-          <Logo className="size-9 shrink-0" /> ZUGFeRD Viewer
+          <Logo className="size-9 shrink-0" /> E-Invoice Validator
         </h1>
         {!query.client_id || client.isError ? (
           <p role="alert" className="text-sm text-destructive">

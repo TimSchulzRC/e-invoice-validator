@@ -686,6 +686,8 @@ heading("12. MCP-Server: Claude sieht genau, was die Person sieht, und ändert n
   const toolNames = (tools.data?.result?.tools ?? []).map((tool) => tool.name).sort();
   check("Es gibt nur lesende Werkzeuge und das Prüfen ohne Speichern", toolNames.join(",") === "find_files,get_file,list_folder,read_file,validate_file", toolNames.join(", ") || JSON.stringify(tools.data));
   check("Alle als nur lesend markiert", (tools.data?.result?.tools ?? []).every((tool) => tool.annotations?.readOnlyHint === true));
+  const hello = (await mcp(tokens[ANNA], "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } })).data?.result;
+  check("Der Server meldet sich als E-Invoice Validator", hello?.serverInfo?.name === "e-invoice-validator" && hello?.instructions?.includes("in E-Invoice Validator:"), JSON.stringify(hello?.serverInfo));
 
   for (const session of [anna, ben, carla]) {
     const token = tokens[session.email];
